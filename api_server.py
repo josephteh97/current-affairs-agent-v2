@@ -78,7 +78,8 @@ class CrewApproveRequest(BaseModel):
 
 # ── Helper: run synchronous agent in thread, stream callbacks via queue ───────
 
-async def _run_agent_streaming(query: str, model: str, ws: WebSocket) -> None:
+async def _run_agent_streaming(query: str, model: str, ws: WebSocket,
+                               images: list | None = None) -> None:
     q: queue.SimpleQueue[dict] = queue.SimpleQueue()
     done_event = asyncio.Event()
 
@@ -99,7 +100,7 @@ async def _run_agent_streaming(query: str, model: str, ws: WebSocket) -> None:
     async def run_in_thread():
         try:
             answer, tools_used, turn_tokens = await loop.run_in_executor(
-                None, run_agent_turn, query, conversation, model, gate, False, step_cb,
+                None, run_agent_turn, query, conversation, model, gate, False, step_cb, None, images,
             )
             # Final token summary (also sent by step_cb, but ensure it's sent)
             session = get_token_stats()
@@ -158,9 +159,10 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 break
             query = data.get("query", "").strip()
             model = data.get("model", DEFAULT_MODEL)
+            images = data.get("images") or None
             if not query:
                 continue
-            await _run_agent_streaming(query, model, ws)
+            await _run_agent_streaming(query, model, ws, images)
     except WebSocketDisconnect:
         pass
 

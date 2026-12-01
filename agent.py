@@ -359,16 +359,26 @@ def get_token_stats() -> dict:
         return dict(_session_tokens)
 
 
-def ollama_chat(messages: list, model: str, stop_sequences: list = None) -> tuple[str, dict]:
-    """Returns (content, usage) where usage = {prompt, completion, duration_ms}."""
+def ollama_chat(messages: list, model: str, stop_sequences: list = None,
+                images: list | None = None) -> tuple[str, dict]:
+    """Returns (content, usage) where usage = {prompt, completion, duration_ms}.
+    images: list of base64 strings or URLs — injected into the last user message for VLM support."""
     import urllib.request
     options = {"temperature": 0.7, "num_predict": 2048}
     if stop_sequences:
         options["stop"] = stop_sequences
 
+    msgs = messages
+    if images:
+        msgs = list(messages)
+        for i in range(len(msgs) - 1, -1, -1):
+            if msgs[i]["role"] == "user":
+                msgs[i] = {**msgs[i], "images": images}
+                break
+
     payload = json.dumps({
         "model": model,
-        "messages": messages,
+        "messages": msgs,
         "stream": False,
         "options": options,
     }).encode()
@@ -469,6 +479,7 @@ def run_agent_turn(
     debug: bool = False,
     step_callback=None,          # Optional[Callable[[dict], None]] — for streaming to WebSocket/API
     custom_system_prompt=None,   # str | None — if set, overrides the RL system prompt rebuild
+    images: list | None = None,  # base64 strings — forwarded to first ollama_chat call (VLM)
 ) -> tuple[str, list, dict]:
     """
     Run one full agentic turn. Returns (final_answer, tools_used_list, token_usage).
@@ -531,10 +542,14 @@ def run_agent_turn(
     loop_messages.append({"role": "user", "content": augmented_input})
 
     iterations = 0
+    _first_images = images  # pass user images only on the first LLM call
     while iterations < MAX_TOOL_LOOPS:
         iterations += 1
         _status("thinking")
-        raw, usage = ollama_chat(loop_messages, model, stop_sequences=["OBSERVATION:", "\nOBSERVATION:"])
+        raw, usage = ollama_chat(loop_messages, model,
+                                 stop_sequences=["OBSERVATION:", "\nOBSERVATION:"],
+                                 images=_first_images)
+        _first_images = None  # only attach images to the first turn
         turn_tokens["prompt"] += usage["prompt"]
         turn_tokens["completion"] += usage["completion"]
         with _token_lock:

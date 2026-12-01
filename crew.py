@@ -340,17 +340,11 @@ class ResearchCrew:
             report = await self._run_researcher(run_id, topic, model, send)
             self._runs[run_id]["report"] = {**asdict(report), "tokens": report.tokens.as_dict()}
 
+            # Researcher auto-completes; no human gate — proceed directly to writer
             await send({
-                "type": "crew_step", "agent": "researcher", "status": "needs_approval",
+                "type": "crew_step", "agent": "researcher", "status": "done",
                 "report": {**asdict(report), "tokens": report.tokens.as_dict()},
             })
-
-            # Wait for human approval of research
-            approved = await self._wait_for_approval(run_id, "research")
-            if not approved:
-                self._runs[run_id]["status"] = "rejected"
-                await send({"type": "crew_step", "agent": "researcher", "status": "rejected"})
-                return None
 
             # ── Phase 2: Writer+Editor ────────────────────────────────────────
             self._runs[run_id]["status"] = "writing"
