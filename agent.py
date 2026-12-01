@@ -35,7 +35,7 @@ warnings.filterwarnings("ignore", message=".*renamed to.*ddgs.*", category=Runti
 # ── Configuration ─────────────────────────────────────────────────────────────
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
-DEFAULT_MODEL   = os.getenv("OLLAMA_MODEL", "llama3.1:8b")
+DEFAULT_MODEL   = os.getenv("OLLAMA_MODEL", "aisingapore/Gemma-SEA-LION-v4.5-E2B-IT:q6_k")
 MAX_TOOL_LOOPS  = 5
 SKILLS_DIR      = Path(__file__).parent / "skills"
 SKILLS_LOCK     = Path(__file__).parent / "skills.lock"
