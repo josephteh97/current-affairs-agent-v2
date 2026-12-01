@@ -202,6 +202,27 @@ cmd_egress_log() {
     docker compose exec -u proxy egress cat /var/log/squid/access.log
 }
 
+cmd_api() {
+    if ! "$PYTHON" -c "import fastapi" 2>/dev/null; then
+        error "fastapi not installed. Run: ./run.sh install"
+        exit 1
+    fi
+    info "Starting ARIA API server on http://localhost:8000 ..."
+    info "WebSocket endpoint: ws://localhost:8000/ws"
+    exec "$PYTHON" -m uvicorn api_server:app --reload --port 8000
+}
+
+cmd_ui() {
+    if [ ! -d "$SCRIPT_DIR/frontend" ]; then
+        error "frontend/ directory not found. Bootstrap it first:"
+        error "  cd $SCRIPT_DIR && npm create astro@latest frontend -- --template minimal --typescript strict"
+        error "  cd frontend && npx astro add react"
+        exit 1
+    fi
+    info "Starting ARIA frontend dev server on http://localhost:4321 ..."
+    cd "$SCRIPT_DIR/frontend" && npm run dev
+}
+
 cmd_lock_skills() {
     # Run only after reviewing changes to skills/*.md — this re-trusts their content.
     "$PYTHON" - <<'PY'
@@ -234,13 +255,17 @@ case "${1:-}" in
     egress-log)       cmd_egress_log ;;
     check)            cmd_check ;;
     mcp)              shift; cmd_mcp "$@" ;;
+    api)              cmd_api ;;
+    ui)               cmd_ui ;;
     -h|--help|help)
         echo ""
         echo -e "${CYN}Usage:${RST}"
-        echo "  ./run.sh                       Start the ARIA agent"
+        echo "  ./run.sh                       Start the ARIA agent (CLI)"
         echo "  ./run.sh --model llama3.2      Use a different Ollama model"
         echo "  ./run.sh --debug               Enable debug output"
         echo "  ./run.sh mcp                   Start the MCP tool server"
+        echo "  ./run.sh api                   Start the FastAPI server (port 8000)"
+        echo "  ./run.sh ui                    Start the Astro frontend dev server (port 4321)"
         echo "  ./run.sh install               Install Python dependencies"
         echo "  ./run.sh check                 Check all dependencies"
         echo "  ./run.sh test                  Run the security tests (tests/)"

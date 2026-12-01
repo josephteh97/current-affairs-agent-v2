@@ -349,7 +349,15 @@ Searches done: {stats['searches_done']} | Honest admissions: {stats['honest_admi
 
 # ── Ollama Client ─────────────────────────────────────────────────────────────
 
-def ollama_chat(messages: list, model: str, stop_sequences: list = None) -> str:
+_session_tokens: dict[str, int] = {"prompt": 0, "completion": 0}
+
+
+def get_token_stats() -> dict:
+    return dict(_session_tokens)
+
+
+def ollama_chat(messages: list, model: str, stop_sequences: list = None) -> tuple[str, dict]:
+    """Returns (content, usage) where usage = {prompt, completion, duration_ms}."""
     import urllib.request
     options = {"temperature": 0.7, "num_predict": 2048}
     if stop_sequences:
@@ -370,7 +378,13 @@ def ollama_chat(messages: list, model: str, stop_sequences: list = None) -> str:
     )
     try:
         with urllib.request.urlopen(req, timeout=120) as resp:
-            return json.loads(resp.read())["message"]["content"]
+            data = json.loads(resp.read())
+            usage = {
+                "prompt": data.get("prompt_eval_count", 0),
+                "completion": data.get("eval_count", 0),
+                "duration_ms": int(data.get("eval_duration", 0) / 1_000_000),
+            }
+            return data["message"]["content"], usage
     except urllib.error.URLError as e:
         raise ConnectionError(
             f"Ollama unreachable at {OLLAMA_BASE_URL}. Is it running? Try: ollama serve\n{e}"
@@ -436,15 +450,28 @@ def parse_react(text: str) -> dict:
 
 # ── Agent Core ────────────────────────────────────────────────────────────────
 
+_IMAGE_URL_RE = re.compile(r"https?://\S+\.(?:jpg|jpeg|png|gif|webp|svg)(?:\?\S*)?", re.IGNORECASE)
+
+
+def _extract_image_urls_from_observation(text: str) -> list[str]:
+    """Pull image URLs out of a tool observation string (e.g. web_fetch output)."""
+    return list(dict.fromkeys(_IMAGE_URL_RE.findall(text)))[:8]
+
+
 def run_agent_turn(
     user_input: str,
     conversation: list,
     model: str,
     gate: ToolGate,
     debug: bool = False,
-) -> tuple[str, list]:
+    step_callback=None,          # Optional[Callable[[dict], None]] — for streaming to WebSocket/API
+    custom_system_prompt=None,   # str | None — if set, overrides the RL system prompt rebuild
+) -> tuple[str, list, dict]:
     """
-    Run one full agentic turn. Returns (final_answer, tools_used_list).
+    Run one full agentic turn. Returns (final_answer, tools_used_list, token_usage).
+
+    token_usage = {"prompt": int, "completion": int} — cost for this single turn.
+    step_callback, if provided, is called at each step: thought, tool_call, tool_result, answer.
 
     Strategy:
       Step 1 — Forced tool use: if current-events query detected, search immediately
@@ -453,6 +480,7 @@ def run_agent_turn(
     """
     tools_used = []
     pre_context = ""
+    turn_tokens: dict[str, int] = {"prompt": 0, "completion": 0}
     gate.new_turn(user_text=user_input)  # URLs the user typed may be fetched this turn
     essay_mode  = is_essay_request(user_input)
 
@@ -484,9 +512,13 @@ def run_agent_turn(
             )
 
     # ── Step 2: Rebuild system prompt with context-appropriate skills ─────────
-    # Update the system message to include/exclude essay skills based on intent
+    # Update the system message to include/exclude essay skills based on intent.
+    # Crew agents pass custom_system_prompt to skip the RL rebuild entirely.
     if conversation and conversation[0]["role"] == "system":
-        conversation[0]["content"] = build_system_prompt(load_memory(), essay_mode=essay_mode)
+        if custom_system_prompt is not None:
+            conversation[0]["content"] = custom_system_prompt
+        else:
+            conversation[0]["content"] = build_system_prompt(load_memory(), essay_mode=essay_mode)
 
     # ── Step 3: Build messages and enter ReAct loop ───────────────────────────
     augmented_input = (pre_context + "User question: " + user_input) if pre_context else user_input
@@ -499,17 +531,28 @@ def run_agent_turn(
     while iterations < MAX_TOOL_LOOPS:
         iterations += 1
         _status("thinking")
-        raw = ollama_chat(loop_messages, model, stop_sequences=["OBSERVATION:", "\nOBSERVATION:"])
+        raw, usage = ollama_chat(loop_messages, model, stop_sequences=["OBSERVATION:", "\nOBSERVATION:"])
+        turn_tokens["prompt"] += usage["prompt"]
+        turn_tokens["completion"] += usage["completion"]
+        _session_tokens["prompt"] += usage["prompt"]
+        _session_tokens["completion"] += usage["completion"]
 
         if debug:
             print(f"\n  ── DEBUG iter={iterations} ──\n{raw}\n  ──────────────────")
 
         parsed = parse_react(raw)
 
+        if parsed.get("thought") and step_callback:
+            step_callback({"type": "thought", "text": parsed["thought"]})
+
         if parsed["type"] == "answer":
             answer = parsed["answer"]
             conversation.append({"role": "assistant", "content": answer})
-            return answer, tools_used
+            if step_callback:
+                step_callback({"type": "answer", "text": answer})
+                step_callback({"type": "tokens", **turn_tokens,
+                               "session_total": _session_tokens["prompt"] + _session_tokens["completion"]})
+            return answer, tools_used, turn_tokens
 
         if parsed["type"] == "action":
             tool_name = parsed["action"].lower()
@@ -526,6 +569,9 @@ def run_agent_turn(
             _tool_detail = str(tool_args.get("query") or tool_args.get("url") or
                                tool_args.get("topic") or "")[:60]
             _status(_tool_phase, _tool_detail)
+            if step_callback:
+                step_callback({"type": "tool_call", "name": tool_name,
+                               "args": {k: str(v)[:200] for k, v in tool_args.items()}})
 
             observation, ran = gate.call(tool_name, tool_args)
             if ran:
@@ -533,6 +579,11 @@ def run_agent_turn(
                 observation = wrap_untrusted(tool_name, observation)
             elif debug:
                 print(f"  [gate] {observation}")
+
+            if step_callback:
+                imgs = _extract_image_urls_from_observation(observation)
+                step_callback({"type": "tool_result", "name": tool_name,
+                               "summary": observation[:400], "images": imgs})
 
             loop_messages.append({"role": "assistant", "content": raw})
             loop_messages.append({
@@ -542,16 +593,24 @@ def run_agent_turn(
             continue
 
         conversation.append({"role": "assistant", "content": raw})
-        return raw, tools_used
+        return raw, tools_used, turn_tokens
 
     # Hit iteration limit — force wrap-up
     loop_messages.append({"role": "user", "content": "Provide your FINAL_ANSWER now."})
     _status("thinking")
-    raw = ollama_chat(loop_messages, model)
+    raw, usage = ollama_chat(loop_messages, model)
+    turn_tokens["prompt"] += usage["prompt"]
+    turn_tokens["completion"] += usage["completion"]
+    _session_tokens["prompt"] += usage["prompt"]
+    _session_tokens["completion"] += usage["completion"]
     parsed = parse_react(raw)
     answer = parsed["answer"] if parsed["type"] == "answer" else raw
     conversation.append({"role": "assistant", "content": answer})
-    return answer, tools_used
+    if step_callback:
+        step_callback({"type": "answer", "text": answer})
+        step_callback({"type": "tokens", **turn_tokens,
+                       "session_total": _session_tokens["prompt"] + _session_tokens["completion"]})
+    return answer, tools_used, turn_tokens
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
@@ -671,8 +730,11 @@ def main():
             continue
 
         try:
-            response, tools_used = run_agent_turn(user_input, conversation, model, gate, debug)
+            response, tools_used, turn_tokens = run_agent_turn(user_input, conversation, model, gate, debug)
             print(f"\nARIA: {response}")
+            session_total = _session_tokens["prompt"] + _session_tokens["completion"]
+            print(f"\n  [tokens: +{turn_tokens['completion']} completion / "
+                  f"{turn_tokens['prompt']} prompt | session total: {session_total}]")
 
             result = evaluate_turn(user_input, response, tools_used, mem)
             if result["lessons"]:

@@ -260,13 +260,23 @@ def web_fetch(url: str, timeout: int = 15) -> str:
         raw = re.sub(r"<(script|style)[^>]*>.*?</\1>", "", raw, flags=re.DOTALL | re.IGNORECASE)
         title_m = re.search(r"<title[^>]*>(.*?)</title>", raw, re.IGNORECASE | re.DOTALL)
         title = html.unescape(title_m.group(1).strip()) if title_m else "No title"
+
+        # Extract image URLs before stripping tags (for VLM / frontend gallery)
+        img_srcs = re.findall(r'<img[^>]+src=["\']([^"\']{10,})["\']', raw, re.IGNORECASE)
+        img_srcs = [s for s in img_srcs if s.startswith("http") and not s.endswith(".svg")][:8]
+
         text = re.sub(r"<[^>]+>", " ", raw)
         text = html.unescape(text)
         text = re.sub(r"[ \t]+", " ", text)
         text = re.sub(r"\n{3,}", "\n\n", text).strip()
         if len(text) > 8000:
             text = text[:8000] + "\n\n[... truncated ...]"
-        return f"Title: {title}\nURL: {url}\n\n{text}"
+
+        images_block = ""
+        if img_srcs:
+            images_block = "\n\n[Images found on page]\n" + "\n".join(img_srcs)
+
+        return f"Title: {title}\nURL: {url}\n\n{text}{images_block}"
     except BlockedURL as e:
         return f"Blocked by security policy: {e}"
     except Exception as e:

@@ -7,3 +7,6 @@
 
 ddgs==9.11.4    # web_search (DuckDuckGo)
 mcp==1.30.0     # mcp_agent_server.py — FastMCP ships inside this package (mcp.server.fastmcp)
+fastapi>=0.115  # api_server.py HTTP + WebSocket server
+uvicorn[standard]>=0.30  # ASGI runner for FastAPI
+pydantic>=2.0   # FastAPI request/response models (FastAPI requires it)
