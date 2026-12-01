@@ -254,7 +254,7 @@ class ResearchCrew:
                         "topic": topic})
 
             report = await self._run_researcher(run_id, topic, model, send)
-            self._runs[run_id]["report"] = asdict(report)
+            self._runs[run_id]["report"] = {**asdict(report), "tokens": report.tokens.as_dict()}
 
             await send({
                 "type": "crew_step", "agent": "researcher", "status": "needs_approval",
@@ -273,7 +273,11 @@ class ResearchCrew:
             await send({"type": "crew_step", "agent": "writer", "status": "running"})
 
             article = await self._run_writer(run_id, report, model, send)
-            self._runs[run_id]["article"] = asdict(article)
+            self._runs[run_id]["article"] = {
+                **asdict(article),
+                "tokens": article.tokens.as_dict(),
+                "crew_tokens": article.crew_tokens.as_dict(),
+            }
 
             await send({
                 "type": "crew_step", "agent": "writer", "status": "needs_approval",
@@ -297,28 +301,36 @@ class ResearchCrew:
 
     # ── Internal ──────────────────────────────────────────────────────────────
 
-    async def _wait_for_approval(self, run_id: str, stage: str) -> bool:
+    async def _wait_for_approval(self, run_id: str, stage: str, timeout: float = 300.0) -> bool:
         key = f"{run_id}:{stage}"
+        # Approval may have arrived before we registered the event (early-POST race)
+        if key in self._decisions:
+            return self._decisions.pop(key)
         event = asyncio.Event()
         self._events[key] = event
-        await event.wait()
-        return self._decisions.get(key, False)
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            self._events.pop(key, None)
+        return self._decisions.pop(key, False)
 
     async def _run_researcher(self, run_id: str, topic: str, model: str,
                                send: Callable) -> ResearchReport:
         gate = _make_gate(_RESEARCHER_SPECS, f"crew-researcher-{run_id}")
         conversation = [{"role": "system", "content": _RESEARCHER_SYSTEM}]
         images_seen: list[str] = []
+        loop = asyncio.get_event_loop()
 
         def step_cb(msg: dict) -> None:
             msg["agent"] = "researcher"
-            asyncio.get_event_loop().call_soon_threadsafe(
+            loop.call_soon_threadsafe(
                 lambda m=msg: asyncio.ensure_future(_send_nowait(send, m))
             )
             if msg.get("type") == "tool_result":
                 images_seen.extend(msg.get("images", []))
 
-        loop = asyncio.get_event_loop()
         _, _, raw_tokens = await loop.run_in_executor(
             None, run_agent_turn,
             f"Research this topic thoroughly and produce a structured report:\n\n{topic}",
@@ -334,10 +346,11 @@ class ResearchCrew:
                            send: Callable) -> Article:
         gate = _make_gate(_WRITER_SPECS, f"crew-writer-{run_id}")
         conversation = [{"role": "system", "content": _WRITER_SYSTEM}]
+        loop = asyncio.get_event_loop()
 
         def step_cb(msg: dict) -> None:
             msg["agent"] = "writer"
-            asyncio.get_event_loop().call_soon_threadsafe(
+            loop.call_soon_threadsafe(
                 lambda m=msg: asyncio.ensure_future(_send_nowait(send, m))
             )
 
@@ -351,7 +364,6 @@ class ResearchCrew:
             f"FULL RESEARCH:\n{report.raw_summary}"
         )
 
-        loop = asyncio.get_event_loop()
         _, _, raw_tokens = await loop.run_in_executor(
             None, run_agent_turn,
             research_input, conversation, model, gate, False, step_cb, _WRITER_SYSTEM,

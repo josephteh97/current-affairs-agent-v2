@@ -269,12 +269,15 @@ def web_fetch(url: str, timeout: int = 15) -> str:
         text = html.unescape(text)
         text = re.sub(r"[ \t]+", " ", text)
         text = re.sub(r"\n{3,}", "\n\n", text).strip()
-        if len(text) > 8000:
-            text = text[:8000] + "\n\n[... truncated ...]"
 
         images_block = ""
         if img_srcs:
             images_block = "\n\n[Images found on page]\n" + "\n".join(img_srcs)
+
+        # Reserve space for the images block so the total stays within budget
+        max_text = max(0, 8000 - len(images_block))
+        if len(text) > max_text:
+            text = text[:max_text] + "\n\n[... truncated ...]"
 
         return f"Title: {title}\nURL: {url}\n\n{text}{images_block}"
     except BlockedURL as e:

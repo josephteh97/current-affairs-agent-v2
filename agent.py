@@ -22,6 +22,7 @@ import sys
 import argparse
 import os
 import random
+import threading
 import warnings
 from datetime import datetime
 from pathlib import Path
@@ -350,10 +351,12 @@ Searches done: {stats['searches_done']} | Honest admissions: {stats['honest_admi
 # ── Ollama Client ─────────────────────────────────────────────────────────────
 
 _session_tokens: dict[str, int] = {"prompt": 0, "completion": 0}
+_token_lock = threading.Lock()
 
 
 def get_token_stats() -> dict:
-    return dict(_session_tokens)
+    with _token_lock:
+        return dict(_session_tokens)
 
 
 def ollama_chat(messages: list, model: str, stop_sequences: list = None) -> tuple[str, dict]:
@@ -534,8 +537,9 @@ def run_agent_turn(
         raw, usage = ollama_chat(loop_messages, model, stop_sequences=["OBSERVATION:", "\nOBSERVATION:"])
         turn_tokens["prompt"] += usage["prompt"]
         turn_tokens["completion"] += usage["completion"]
-        _session_tokens["prompt"] += usage["prompt"]
-        _session_tokens["completion"] += usage["completion"]
+        with _token_lock:
+            _session_tokens["prompt"] += usage["prompt"]
+            _session_tokens["completion"] += usage["completion"]
 
         if debug:
             print(f"\n  ── DEBUG iter={iterations} ──\n{raw}\n  ──────────────────")
@@ -601,8 +605,9 @@ def run_agent_turn(
     raw, usage = ollama_chat(loop_messages, model)
     turn_tokens["prompt"] += usage["prompt"]
     turn_tokens["completion"] += usage["completion"]
-    _session_tokens["prompt"] += usage["prompt"]
-    _session_tokens["completion"] += usage["completion"]
+    with _token_lock:
+        _session_tokens["prompt"] += usage["prompt"]
+        _session_tokens["completion"] += usage["completion"]
     parsed = parse_react(raw)
     answer = parsed["answer"] if parsed["type"] == "answer" else raw
     conversation.append({"role": "assistant", "content": answer})

@@ -112,17 +112,17 @@ async def _run_agent_streaming(query: str, model: str, ws: WebSocket) -> None:
             done_event.set()
 
     task = asyncio.create_task(run_in_thread())
-
-    while not done_event.is_set() or not q.empty():
+    try:
+        while not done_event.is_set() or not q.empty():
+            while not q.empty():
+                await ws.send_json(q.get_nowait())
+            await asyncio.sleep(0.05)
+        # Final drain: messages may have landed during the last sleep
         while not q.empty():
-            msg = q.get_nowait()
-            try:
-                await ws.send_json(msg)
-            except Exception:
-                return
-        await asyncio.sleep(0.05)
-
-    await task  # propagate exceptions
+            await ws.send_json(q.get_nowait())
+        await task  # propagate exceptions on clean exit
+    except Exception:
+        task.cancel()
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
