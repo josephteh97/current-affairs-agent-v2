@@ -7,7 +7,7 @@ import { TokenCounter } from "./TokenCounter";
 import { ApprovalModal } from "./ApprovalModal";
 import type { ResearchReport } from "./ApprovalModal";
 import { PublishModal } from "./PublishModal";
-import type { Article } from "./PublishModal";
+import type { Article, ValidationReport } from "./PublishModal";
 
 const API = "http://localhost:8000";
 
@@ -34,6 +34,7 @@ export function ChatPanel() {
   const [crewTopic, setCrewTopic] = useState("");
   const [pendingReport, setPendingReport] = useState<ResearchReport | null>(null);
   const [pendingArticle, setPendingArticle] = useState<Article | null>(null);
+  const [pendingValidation, setPendingValidation] = useState<ValidationReport | null>(null);
   const chatBottomRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -95,6 +96,7 @@ export function ChatPanel() {
     setImages([]);
     setPendingReport(null);
     setPendingArticle(null);
+    setPendingValidation(null);
     setBusy(true);
     // For crew we use the crew WebSocket — but simplest is to POST and watch the shared WS
     // We repurpose the main WS by opening a dedicated crew WS connection
@@ -109,6 +111,7 @@ export function ChatPanel() {
         }
         if (msg.type === "crew_step" && msg.status === "needs_approval" && "article" in msg) {
           setPendingArticle(msg.article as Article);
+          if ("validation" in msg) setPendingValidation(msg.validation as ValidationReport);
         }
         if (msg.type === "crew_step" &&
             (msg.status === "approved" || msg.status === "rejected" || msg.status === "error")) {
@@ -149,6 +152,7 @@ export function ChatPanel() {
       body: JSON.stringify({ run_id: runId, approved: true }),
     });
     setPendingArticle(null);
+    setPendingValidation(null);
   }, []);
 
   const rejectArticle = useCallback(async (runId: string) => {
@@ -158,6 +162,7 @@ export function ChatPanel() {
       body: JSON.stringify({ run_id: runId, approved: false }),
     });
     setPendingArticle(null);
+    setPendingValidation(null);
     setBusy(false);
   }, []);
 
@@ -215,9 +220,9 @@ export function ChatPanel() {
             <>
               <div className="crew-panel">
                 <p className="crew-desc">
-                  Run a 2-agent research crew: <strong>Researcher</strong> gathers and structures
-                  facts, then hands off to <strong>Writer+Editor</strong> for a polished article.
-                  You approve each stage.
+                  Run a 3-agent research crew: <strong>Researcher</strong> gathers facts,
+                  <strong> Writer</strong> drafts the article, then <strong>Fact-Checker</strong> counter-checks
+                  key claims before you approve publication.
                 </p>
                 <div className="input-row">
                   <input
@@ -254,6 +259,7 @@ export function ChatPanel() {
       {pendingArticle && (
         <PublishModal
           article={pendingArticle}
+          validation={pendingValidation}
           onPublish={publishArticle}
           onReject={rejectArticle}
         />

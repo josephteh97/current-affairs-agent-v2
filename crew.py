@@ -67,13 +67,24 @@ class Article:
     status: str = "pending_approval"
 
 
+@dataclass
+class ValidationReport:
+    run_id: str
+    verdicts: list[dict]  # [{claim, verdict, evidence}]  verdict = verified|uncertain|disputed
+    overall: str          # "passes" | "has_issues" | "disputed"
+    tokens: TokenUsage
+    status: str = "done"
+
+
 # ── Per-agent tool subsets ────────────────────────────────────────────────────
 
 _RESEARCHER_TOOLS = {"web_search", "web_fetch", "rate_source", "get_best_sources"}
 _WRITER_TOOLS     = {"write_essay", "recall_writing_feedback", "log_writing_feedback"}
+_CHECKER_TOOLS    = {"web_search", "web_fetch"}
 
 _RESEARCHER_SPECS = {k: v for k, v in SPECS.items() if k in _RESEARCHER_TOOLS}
 _WRITER_SPECS     = {k: v for k, v in SPECS.items() if k in _WRITER_TOOLS}
+_CHECKER_SPECS    = {k: v for k, v in SPECS.items() if k in _CHECKER_TOOLS}
 
 
 def _make_gate(specs: dict, audit_host: str) -> ToolGate:
@@ -123,6 +134,45 @@ Your FINAL_ANSWER MUST follow this exact structure:
 <2-3 paragraph summary of findings>
 
 Cite every claim. If you cannot find reliable sources, say so honestly."""
+
+
+_CHECKER_SYSTEM = f"""You are a Fact-Checker for ARIA, an agentic news intelligence system.
+Today is {_TODAY}.
+
+You will receive a draft article. Your job: counter-check 3–5 key factual claims by doing fresh web searches.
+
+TOOLS available to you:
+- web_search(query, num_results, mode): search DuckDuckGo for information
+- web_fetch(url): read a source article to verify specific details
+
+REACT FORMAT — always use this exact format:
+THOUGHT: <your reasoning>
+ACTION: <tool_name>
+ACTION_INPUT: {{"key": "value"}}
+OBSERVATION: (filled by system)
+
+...repeat for each claim to check...
+
+FINAL_ANSWER: <structured validation report>
+
+Your FINAL_ANSWER MUST follow this exact structure:
+## Verdicts
+- CLAIM: <exact claim from article>
+  VERDICT: verified
+  EVIDENCE: <1-2 sentences of supporting evidence with source URL>
+- CLAIM: <next claim>
+  VERDICT: uncertain
+  EVIDENCE: <why you couldn't confirm>
+- CLAIM: <another claim>
+  VERDICT: disputed
+  EVIDENCE: <1-2 sentences of contradicting evidence with source URL>
+
+## Overall
+passes
+
+(Replace "passes" with "has_issues" if 1-2 claims are disputed, or "disputed" if most claims are disputed.)
+
+Only check factual, verifiable claims — skip opinions and predictions."""
 
 
 _WRITER_SYSTEM = f"""You are a Writer and Editor for ARIA, an agentic news intelligence system.
@@ -205,6 +255,40 @@ def _parse_article(text: str, run_id: str, tokens: TokenUsage,
     )
 
 
+def _parse_validation_report(text: str, run_id: str, tokens: TokenUsage) -> ValidationReport:
+    verdicts = []
+
+    verdicts_m = re.search(r"##\s*Verdicts\s*\n(.*?)(?=##|\Z)", text, re.DOTALL | re.IGNORECASE)
+    if verdicts_m:
+        for block in re.split(r"(?=- CLAIM:)", verdicts_m.group(1)):
+            block = block.strip()
+            if not block:
+                continue
+            claim_m   = re.search(r"CLAIM:\s*(.+?)(?=VERDICT:|$)", block, re.DOTALL)
+            verdict_m = re.search(r"VERDICT:\s*(verified|uncertain|disputed)", block, re.IGNORECASE)
+            evid_m    = re.search(r"EVIDENCE:\s*(.+?)(?=-\s*CLAIM:|$)", block, re.DOTALL)
+            if claim_m:
+                verdicts.append({
+                    "claim":    claim_m.group(1).strip(),
+                    "verdict":  verdict_m.group(1).lower() if verdict_m else "uncertain",
+                    "evidence": evid_m.group(1).strip() if evid_m else "",
+                })
+
+    overall_m = re.search(r"##\s*Overall\s*\n(.+?)(?=##|\Z)", text, re.DOTALL | re.IGNORECASE)
+    overall = "passes"
+    if overall_m:
+        t = overall_m.group(1).strip().lower()
+        if "disputed" in t:
+            overall = "disputed"
+        elif "has_issues" in t or "has issues" in t:
+            overall = "has_issues"
+
+    if not verdicts:
+        overall = "uncertain"
+
+    return ValidationReport(run_id=run_id, verdicts=verdicts, overall=overall, tokens=tokens)
+
+
 # ── Crew orchestrator ─────────────────────────────────────────────────────────
 
 class ResearchCrew:
@@ -279,11 +363,32 @@ class ResearchCrew:
                 "crew_tokens": article.crew_tokens.as_dict(),
             }
 
+            # ── Phase 3: Fact-Checker ─────────────────────────────────────────
+            self._runs[run_id]["status"] = "checking"
+            await send({"type": "crew_step", "agent": "factchecker", "status": "running"})
+
+            validation = await self._run_checker(run_id, article, model, send)
+            self._runs[run_id]["validation"] = {
+                **asdict(validation), "tokens": validation.tokens.as_dict()
+            }
+            await send({
+                "type": "crew_step", "agent": "factchecker", "status": "done",
+                "tokens": validation.tokens.as_dict(),
+            })
+
+            # Full crew total now includes checker
+            full_crew = TokenUsage(
+                prompt=report.tokens.prompt + article.tokens.prompt + validation.tokens.prompt,
+                completion=report.tokens.completion + article.tokens.completion + validation.tokens.completion,
+            )
+
+            # Present article + validation together for human publish decision
             await send({
                 "type": "crew_step", "agent": "writer", "status": "needs_approval",
                 "article": {**asdict(article),
                             "tokens": article.tokens.as_dict(),
-                            "crew_tokens": article.crew_tokens.as_dict()},
+                            "crew_tokens": full_crew.as_dict()},
+                "validation": {**asdict(validation), "tokens": validation.tokens.as_dict()},
             })
 
             # Wait for human publish approval
@@ -377,6 +482,35 @@ class ResearchCrew:
         )
         body = conversation[-1]["content"] if len(conversation) > 1 else ""
         return _parse_article(body, run_id, tokens, crew_tokens)
+
+    async def _run_checker(self, run_id: str, article: Article, model: str,
+                            send: Callable) -> ValidationReport:
+        gate = _make_gate(_CHECKER_SPECS, f"crew-checker-{run_id}")
+        conversation = [{"role": "system", "content": _CHECKER_SYSTEM}]
+        loop = asyncio.get_event_loop()
+
+        def step_cb(msg: dict) -> None:
+            msg["agent"] = "factchecker"
+            loop.call_soon_threadsafe(
+                lambda m=msg: asyncio.ensure_future(_send_nowait(send, m))
+            )
+
+        checker_input = (
+            f"Fact-check the following article. Verify 3–5 key factual claims.\n\n"
+            f"HEADLINE: {article.headline}\n\n"
+            f"ARTICLE:\n{article.body[:3000]}\n\n"
+            f"SOURCES CITED:\n" + "\n".join(f"- {s}" for s in article.sources[:5])
+        )
+
+        _, _, raw_tokens = await loop.run_in_executor(
+            None, run_agent_turn,
+            checker_input, conversation, model, gate, False, step_cb, _CHECKER_SYSTEM,
+        )
+
+        tokens = TokenUsage()
+        tokens.add(raw_tokens)
+        result = conversation[-1]["content"] if len(conversation) > 1 else ""
+        return _parse_validation_report(result, run_id, tokens)
 
 
 async def _send_nowait(send, msg):

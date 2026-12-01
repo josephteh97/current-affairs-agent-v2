@@ -17,6 +17,7 @@ function StepIcon({ type }: { type: string }) {
     tool_result: "📋",
     answer: "✅",
     crew_step: "🤖",
+    factchecker: "🔍",
     error: "❌",
   };
   return <span className="step-icon">{icons[type] ?? "⚙️"}</span>;

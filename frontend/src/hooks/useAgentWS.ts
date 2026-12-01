@@ -7,7 +7,7 @@ export type AgentMsg =
   | { type: "tokens"; prompt: number; completion: number; session_total: number }
   | { type: "answer"; text: string }
   | { type: "done"; answer: string; tools: string[]; tokens: { prompt: number; completion: number } }
-  | { type: "crew_step"; agent: "researcher" | "writer"; status: string; run_id?: string; report?: unknown; article?: unknown; tokens?: { prompt: number; completion: number; total: number } }
+  | { type: "crew_step"; agent: "researcher" | "writer" | "factchecker"; status: string; run_id?: string; report?: unknown; article?: unknown; validation?: unknown; tokens?: { prompt: number; completion: number; total: number } }
   | { type: "error"; text: string; run_id?: string };
 
 export type TokenState = { prompt: number; completion: number; sessionTotal: number };

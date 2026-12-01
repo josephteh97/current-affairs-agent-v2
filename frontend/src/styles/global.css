@@ -137,3 +137,31 @@ a { color: var(--accent); }
 .article-heading { font-weight: 600; color: var(--text); margin: 8px 0 4px; }
 .article-para { margin-bottom: 4px; }
 .source-quality { color: var(--text-dim); font-size: 0.8rem; }
+
+/* ── Publish modal two-column layout ── */
+.modal-columns { display: flex; gap: 16px; }
+.modal-col { flex: 1; min-width: 0; }
+
+/* ── Fact-check verdicts ── */
+.modal-section h4 { display: flex; align-items: center; gap: 8px; }
+.overall-badge {
+  font-size: 0.7rem; font-weight: 600; padding: 2px 8px; border-radius: 10px;
+  text-transform: uppercase; letter-spacing: 0.5px;
+}
+.overall-passes    { background: rgba(63,185,80,0.15);  color: var(--accent2); }
+.overall-has_issues { background: rgba(210,153,34,0.15); color: var(--warn); }
+.overall-disputed  { background: rgba(248,81,73,0.15);  color: var(--danger); }
+.overall-uncertain { background: rgba(139,148,158,0.15); color: var(--text-dim); }
+
+.verdict-list { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.verdict-item { display: flex; gap: 8px; padding: 8px 10px; border-radius: 6px; font-size: 0.82rem; }
+.verdict-verified  { background: rgba(63,185,80,0.07);  border-left: 3px solid var(--accent2); }
+.verdict-uncertain { background: rgba(210,153,34,0.07); border-left: 3px solid var(--warn); }
+.verdict-disputed  { background: rgba(248,81,73,0.07);  border-left: 3px solid var(--danger); }
+.verdict-icon { flex-shrink: 0; font-weight: 700; width: 14px; padding-top: 1px; }
+.verdict-verified  .verdict-icon { color: var(--accent2); }
+.verdict-uncertain .verdict-icon { color: var(--warn); }
+.verdict-disputed  .verdict-icon { color: var(--danger); }
+.verdict-body { flex: 1; min-width: 0; }
+.verdict-claim { font-weight: 500; color: var(--text); line-height: 1.4; }
+.verdict-evidence { margin-top: 3px; color: var(--text-dim); font-size: 0.78rem; line-height: 1.4; }
