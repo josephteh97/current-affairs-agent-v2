@@ -139,7 +139,16 @@ export function ChatPanel() {
     const ws = new WebSocket("ws://localhost:8000/crew/ws");
     crewWSRef.current = ws;
 
-    ws.onopen = () => ws.send(JSON.stringify({ topic }));
+    ws.onopen = () => {
+      // Guard: if cleanup already closed this socket, don't send
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ topic }));
+    };
+    // Safety net: if the socket closes unexpectedly (e.g. mode switch before onopen),
+    // release the busy lock so the UI doesn't freeze permanently.
+    ws.onclose = () => {
+      if (crewWSRef.current === ws) crewWSRef.current = null;
+      setBusy(false);
+    };
     ws.onmessage = (ev) => {
       try {
         const msg: AgentMsg = JSON.parse(ev.data);

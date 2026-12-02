@@ -127,12 +127,16 @@ _CHECKER_SPECS    = {k: v for k, v in SPECS.items() if k in _CHECKER_TOOLS}
 
 
 def _fetch_images_as_b64(urls: list[str], max_images: int = 4) -> list[str]:
-    """Download up to max_images image URLs and return raw base64 strings for Ollama VLM."""
+    """Download up to max_images image URLs and return raw base64 strings for Ollama VLM.
+
+    Uses tools._SAFE_OPENER so SSRF protection, egress-proxy routing, and audit
+    logging all apply — identical to the web_fetch path.
+    """
     result: list[str] = []
     for url in urls[:max_images]:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "ARIA-VLM/1.0"})
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with _tools._SAFE_OPENER.open(req, timeout=5) as resp:
                 result.append(base64.b64encode(resp.read()).decode())
         except Exception:
             continue
@@ -297,7 +301,8 @@ def _parse_article(text: str, run_id: str, tokens: TokenUsage,
     headline_m = re.search(r"^#\s+(.+)", text, re.MULTILINE)
     headline = headline_m.group(1).strip() if headline_m else text.splitlines()[0][:120]
 
-    raw_sources = _parse_section(text, "Sources") or _parse_section(text, "References")
+    raw_sources = (_parse_section(text, "Sources") or _parse_section(text, "Source")
+                   or _parse_section(text, "References"))
     sources = []
     for line in raw_sources.splitlines():
         line = line.strip().lstrip("- •*0123456789.").strip()
@@ -387,10 +392,12 @@ class ResearchCrew:
     async def run(
         self,
         topic: str,
-        model: str = DEFAULT_MODEL,   # kept for API compat; per-agent models override this
+        model: str = DEFAULT_MODEL,   # overrides researcher model; use constructor for VLMs
         ws_send: Callable[[dict], Awaitable[None]] | None = None,
     ) -> Article | None:
         run_id = str(uuid.uuid4())[:8]
+        # Caller's model= selects the researcher's LLM; fall back to per-instance default.
+        researcher_model = model if model != DEFAULT_MODEL else self._researcher_model
         self._runs[run_id] = {"status": "starting", "topic": topic}
 
         async def send(msg: dict) -> None:
@@ -403,22 +410,22 @@ class ResearchCrew:
             self._runs[run_id]["status"] = "researching"
             await send({
                 "type": "crew_step", "agent": "researcher", "status": "running",
-                "topic": topic, "model_label": _model_label(self._researcher_model),
+                "topic": topic, "model_label": _model_label(researcher_model),
             })
 
-            report = await self._run_researcher(run_id, topic, send)
+            report = await self._run_researcher(run_id, topic, send, researcher_model)
             self._runs[run_id]["report"] = {**asdict(report), "tokens": report.tokens.as_dict()}
 
             await send({
                 "type": "crew_step", "agent": "researcher", "status": "done",
-                "model_label": _model_label(self._researcher_model),
+                "model_label": _model_label(researcher_model),
                 "report": {**asdict(report), "tokens": report.tokens.as_dict()},
                 "tokens": report.tokens.as_dict(),
             })
 
             # ── Phase 2: Writer (VLM — receives typed visual handoff) ─────────
             # Download the image URLs the researcher harvested; pass as b64 to the VLM.
-            img_b64 = await asyncio.get_event_loop().run_in_executor(
+            img_b64 = await asyncio.get_running_loop().run_in_executor(
                 None, _fetch_images_as_b64, report.images
             )
             self._runs[run_id]["status"] = "writing"
@@ -457,6 +464,9 @@ class ResearchCrew:
                 prompt=report.tokens.prompt + article.tokens.prompt + validation.tokens.prompt,
                 completion=report.tokens.completion + article.tokens.completion + validation.tokens.completion,
             )
+            # Backfill _runs with the complete 3-agent total so GET /crew/{id} is consistent
+            article.crew_tokens = full_crew
+            self._runs[run_id]["article"]["crew_tokens"] = full_crew.as_dict()
 
             await send({
                 "type": "crew_step", "agent": "writer", "status": "needs_approval",
@@ -496,11 +506,13 @@ class ResearchCrew:
             self._events.pop(key, None)
         return self._decisions.pop(key, False)
 
-    async def _run_researcher(self, run_id: str, topic: str, send: Callable) -> ResearchReport:
+    async def _run_researcher(self, run_id: str, topic: str, send: Callable,
+                               model: str | None = None) -> ResearchReport:
         gate = _make_gate(_RESEARCHER_SPECS, f"crew-researcher-{run_id}")
         conversation = [{"role": "system", "content": _RESEARCHER_SYSTEM}]
         images_seen: list[str] = []
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
+        researcher_model = model or self._researcher_model
 
         def step_cb(msg: dict) -> None:
             msg["agent"] = "researcher"
@@ -514,7 +526,7 @@ class ResearchCrew:
         _, _, raw_tokens = await loop.run_in_executor(
             None, run_agent_turn,
             f"Research this topic thoroughly and produce a structured report:\n\n{topic}",
-            conversation, self._researcher_model, gate, False, step_cb, _RESEARCHER_SYSTEM,
+            conversation, researcher_model, gate, False, step_cb, _RESEARCHER_SYSTEM,
         )
 
         tokens = TokenUsage()
@@ -530,7 +542,7 @@ class ResearchCrew:
         """VLM writer — receives the researcher's typed handoff including visual context."""
         gate = _make_gate(_WRITER_SPECS, f"crew-writer-{run_id}")
         conversation = [{"role": "system", "content": _WRITER_SYSTEM}]
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
 
         def step_cb(msg: dict) -> None:
             msg["agent"] = "writer"
@@ -575,7 +587,7 @@ class ResearchCrew:
         """VLM fact-checker — receives the same visual context as the writer for cross-verification."""
         gate = _make_gate(_CHECKER_SPECS, f"crew-checker-{run_id}")
         conversation = [{"role": "system", "content": _CHECKER_SYSTEM}]
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
 
         def step_cb(msg: dict) -> None:
             msg["agent"] = "factchecker"
