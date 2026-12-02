@@ -236,6 +236,29 @@ PY
     ok "skills.lock updated — commit it together with the skill changes."
 }
 
+cmd_pull_vlm() {
+    # Pull the local VLM models used by Writer and FactChecker crew agents.
+    # These are free, run locally — no cloud charges.
+    echo ""
+    info "Pulling crew VLM models (local, no cloud)..."
+    echo ""
+    for model in "llava:7b" "moondream"; do
+        info "  ollama pull $model"
+        if ollama pull "$model"; then
+            ok "  $model pulled successfully"
+        else
+            warn "  $model failed — check disk space / Ollama version"
+        fi
+        echo ""
+    done
+    echo ""
+    ok "Done. Edit WRITER_MODEL / CHECKER_MODEL in crew.py to swap models."
+    echo ""
+    info "To use a different VLM, set the constants at the top of crew.py:"
+    echo "    WRITER_MODEL  = \"llava:7b\"   # or llava:13b, llava-llama3, minicpm-v"
+    echo "    CHECKER_MODEL = \"moondream\"  # or any other VLM on ollama.com/library"
+}
+
 cmd_test() {
     local rc=0
     for t in tests/test_*.py; do
@@ -248,6 +271,7 @@ cmd_test() {
 # ── Entrypoint ────────────────────────────────────────────────────────────────
 case "${1:-}" in
     install)          cmd_install ;;
+    pull-vlm)         cmd_pull_vlm ;;
     test)             cmd_test ;;
     lock-skills)      cmd_lock_skills ;;
     docker)           shift; cmd_docker "$@" ;;
@@ -269,7 +293,8 @@ case "${1:-}" in
         echo "  ./run.sh install               Install Python dependencies"
         echo "  ./run.sh check                 Check all dependencies"
         echo "  ./run.sh test                  Run the security tests (tests/)"
-        echo "  ./run.sh lock-skills           Re-hash skills/*.md after reviewing changes"
+        echo "  ./run.sh pull-vlm              Pull VLM models for Writer + FactChecker (llava:7b, moondream)"
+  echo "  ./run.sh lock-skills           Re-hash skills/*.md after reviewing changes"
         echo "  ./run.sh docker [--auto]       Run ARIA in the locked-down container"
         echo "  ./run.sh docker-test           Run the security tests inside the container"
         echo "  ./run.sh egress-log            Show every outbound request the proxy allowed/denied"

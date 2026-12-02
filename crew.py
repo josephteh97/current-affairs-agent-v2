@@ -1,18 +1,28 @@
 """
-crew.py — ARIA Two-Agent Research Crew
+crew.py — ARIA Three-Agent Research Crew with VLM Visual Handoff
 
-Researcher agent (web_search, web_fetch, rate_source, get_best_sources)
-  → typed ResearchReport handoff → human approval
-Writer+Editor agent (write_essay, recall_writing_feedback, log_writing_feedback)
-  → Article → human approval before publish
+Researcher  (text-only, web tools)
+  → ResearchReport — typed handoff carrying text claims AND harvested image URLs
+Writer      (VLM — sees the images, drafts the article)
+  → Article — another typed handoff
+FactChecker (VLM — re-sees the same images, counter-checks claims)
+  → ValidationReport → human publish gate
 
-Each agent gets a fresh ToolGate restricted to its own tool subset.
+Visual handoff path:
+  web_fetch scrapes image URLs  →  ResearchReport.images  →
+  _fetch_images_as_b64() downloads them  →  passed as base64 to Writer / FactChecker
+  via run_agent_turn(images=…)  →  ollama_chat injects them into the last user message.
+
+Each agent runs a different Ollama model (see RESEARCHER_MODEL / WRITER_MODEL /
+CHECKER_MODEL) and gets a fresh ToolGate restricted to its own tool subset.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import re
+import urllib.request
 import uuid
 from dataclasses import dataclass, asdict, field
 from typing import Callable, Awaitable
@@ -21,6 +31,35 @@ import tools as _tools
 from tool_gate import SPECS, AuditLog, Spec, ToolGate
 from tools import AUDIT_LOG, DATA_DIR
 from agent import run_agent_turn, DEFAULT_MODEL, _extract_image_urls_from_observation
+
+# ── Per-agent model assignment ────────────────────────────────────────────────
+# Swap these once you have the models pulled (`./run.sh pull-vlm`).
+# Researcher is text-only; Writer + FactChecker are VLMs that visually process
+# the images harvested during research (the typed visual handoff).
+RESEARCHER_MODEL: str = DEFAULT_MODEL    # text-only ReAct agent
+WRITER_MODEL:     str = "llava:7b"       # VLM: sees harvested images when drafting
+CHECKER_MODEL:    str = "moondream"      # VLM: visually verifies claims
+
+# Short human-readable labels shown in the frontend pipeline cards
+_MODEL_LABELS: dict[str, str] = {
+    DEFAULT_MODEL:               "SEA-LION 2B",
+    "llava:7b":                  "LLaVA 7B 👁",
+    "llava:13b":                 "LLaVA 13B 👁",
+    "llava-llama3":              "LLaVA-Llama3 👁",
+    "moondream":                 "Moondream 👁",
+    "minicpm-v":                 "MiniCPM-V 👁",
+    "deepseek-vl2:1b":           "DeepSeek-VL2 1B 👁",
+    "deepseek-vl2:3b":           "DeepSeek-VL2 3B 👁",
+    "glm4v:9b":                  "GLM-4V 9B 👁",
+}
+
+def _model_label(model: str) -> str:
+    if model in _MODEL_LABELS:
+        return _MODEL_LABELS[model]
+    # Derive a readable name from the model string as fallback
+    base = model.split("/")[-1]            # strip namespace
+    name, _, tag = base.partition(":")
+    return f"{name} {tag}" if tag else name
 
 # ── Typed handoff objects ─────────────────────────────────────────────────────
 
@@ -85,6 +124,19 @@ _CHECKER_TOOLS    = {"web_search", "web_fetch"}
 _RESEARCHER_SPECS = {k: v for k, v in SPECS.items() if k in _RESEARCHER_TOOLS}
 _WRITER_SPECS     = {k: v for k, v in SPECS.items() if k in _WRITER_TOOLS}
 _CHECKER_SPECS    = {k: v for k, v in SPECS.items() if k in _CHECKER_TOOLS}
+
+
+def _fetch_images_as_b64(urls: list[str], max_images: int = 4) -> list[str]:
+    """Download up to max_images image URLs and return raw base64 strings for Ollama VLM."""
+    result: list[str] = []
+    for url in urls[:max_images]:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "ARIA-VLM/1.0"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                result.append(base64.b64encode(resp.read()).decode())
+        except Exception:
+            continue
+    return result
 
 
 def _make_gate(specs: dict, audit_host: str) -> ToolGate:
@@ -205,29 +257,34 @@ Write for a general educated audience. Be accurate, cite sources, avoid speculat
 
 # ── Report parsing helpers ────────────────────────────────────────────────────
 
+def _parse_section(text: str, heading: str) -> str:
+    """Return the body of a ## Heading section, or '' if not found."""
+    m = re.search(
+        rf"##\s*{re.escape(heading)}\s*\n(.*?)(?=##|\Z)",
+        text, re.DOTALL | re.IGNORECASE,
+    )
+    return m.group(1).strip() if m else ""
+
+
 def _parse_research_report(text: str, topic: str, run_id: str, tokens: TokenUsage,
                             images: list[str]) -> ResearchReport:
     claims, sources = [], []
 
-    claims_m = re.search(r"##\s*Claims\s*\n(.*?)(?=##|\Z)", text, re.DOTALL | re.IGNORECASE)
-    if claims_m:
-        for line in claims_m.group(1).strip().splitlines():
-            line = line.strip().lstrip("- •*").strip()
-            if line:
-                claims.append(line)
+    for line in _parse_section(text, "Claims").splitlines():
+        line = line.strip().lstrip("- •*").strip()
+        if line:
+            claims.append(line)
 
-    sources_m = re.search(r"##\s*Sources\s*\n(.*?)(?=##|\Z)", text, re.DOTALL | re.IGNORECASE)
-    if sources_m:
-        for line in sources_m.group(1).strip().splitlines():
-            line = line.strip().lstrip("- •*").strip()
-            if not line:
-                continue
-            parts = [p.strip() for p in line.split("|")]
-            sources.append({
-                "title": parts[0] if parts else line,
-                "url": parts[1] if len(parts) > 1 else "",
-                "quality": parts[2] if len(parts) > 2 else "",
-            })
+    for line in _parse_section(text, "Sources").splitlines():
+        line = line.strip().lstrip("- •*").strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        sources.append({
+            "title": parts[0] if parts else line,
+            "url": parts[1] if len(parts) > 1 else "",
+            "quality": parts[2] if len(parts) > 2 else "",
+        })
 
     return ResearchReport(
         run_id=run_id, topic=topic, claims=claims, sources=sources,
@@ -240,14 +297,12 @@ def _parse_article(text: str, run_id: str, tokens: TokenUsage,
     headline_m = re.search(r"^#\s+(.+)", text, re.MULTILINE)
     headline = headline_m.group(1).strip() if headline_m else text.splitlines()[0][:120]
 
-    sources_m = re.search(r"(?:##\s*Sources?|##\s*References?)\s*\n(.*?)(?=##|\Z)", text,
-                          re.DOTALL | re.IGNORECASE)
+    raw_sources = _parse_section(text, "Sources") or _parse_section(text, "References")
     sources = []
-    if sources_m:
-        for line in sources_m.group(1).strip().splitlines():
-            line = line.strip().lstrip("- •*0123456789.").strip()
-            if line:
-                sources.append(line)
+    for line in raw_sources.splitlines():
+        line = line.strip().lstrip("- •*0123456789.").strip()
+        if line:
+            sources.append(line)
 
     return Article(
         run_id=run_id, headline=headline, body=text,
@@ -258,15 +313,15 @@ def _parse_article(text: str, run_id: str, tokens: TokenUsage,
 def _parse_validation_report(text: str, run_id: str, tokens: TokenUsage) -> ValidationReport:
     verdicts = []
 
-    verdicts_m = re.search(r"##\s*Verdicts\s*\n(.*?)(?=##|\Z)", text, re.DOTALL | re.IGNORECASE)
-    if verdicts_m:
-        for block in re.split(r"(?=- CLAIM:)", verdicts_m.group(1)):
+    verdicts_raw = _parse_section(text, "Verdicts")
+    if verdicts_raw:
+        for block in re.split(r"(?=[-*•]\s*CLAIM:)", verdicts_raw, flags=re.IGNORECASE):
             block = block.strip()
             if not block:
                 continue
-            claim_m   = re.search(r"CLAIM:\s*(.+?)(?=VERDICT:|$)", block, re.DOTALL)
+            claim_m   = re.search(r"CLAIM:\s*(.+?)(?=VERDICT:|$)", block, re.DOTALL | re.IGNORECASE)
             verdict_m = re.search(r"VERDICT:\s*(verified|uncertain|disputed)", block, re.IGNORECASE)
-            evid_m    = re.search(r"EVIDENCE:\s*(.+?)(?=-\s*CLAIM:|$)", block, re.DOTALL)
+            evid_m    = re.search(r"EVIDENCE:\s*(.+?)(?=[-*•]\s*CLAIM:|$)", block, re.DOTALL | re.IGNORECASE)
             if claim_m:
                 verdicts.append({
                     "claim":    claim_m.group(1).strip(),
@@ -274,13 +329,12 @@ def _parse_validation_report(text: str, run_id: str, tokens: TokenUsage) -> Vali
                     "evidence": evid_m.group(1).strip() if evid_m else "",
                 })
 
-    overall_m = re.search(r"##\s*Overall\s*\n(.+?)(?=##|\Z)", text, re.DOTALL | re.IGNORECASE)
     overall = "passes"
-    if overall_m:
-        t = overall_m.group(1).strip().lower()
-        if "disputed" in t:
+    overall_raw = _parse_section(text, "Overall").lower()
+    if overall_raw:
+        if "disputed" in overall_raw:
             overall = "disputed"
-        elif "has_issues" in t or "has issues" in t:
+        elif "has_issues" in overall_raw or "has issues" in overall_raw:
             overall = "has_issues"
 
     if not verdicts:
@@ -293,12 +347,25 @@ def _parse_validation_report(text: str, run_id: str, tokens: TokenUsage) -> Vali
 
 class ResearchCrew:
     """
-    Runs the two-agent crew. Use one instance per server process.
-    Call `approve(run_id, stage, approved)` from HTTP handlers to unblock
-    the waiting agent.
+    Three-agent research crew with typed VLM visual handoffs.
+
+    Model assignment:
+      Researcher  — RESEARCHER_MODEL (text-only)
+      Writer      — WRITER_MODEL     (VLM: receives harvested images)
+      FactChecker — CHECKER_MODEL    (VLM: receives same images for visual verification)
+
+    Override models per-instance for A/B testing or when swapping VLMs.
     """
 
-    def __init__(self):
+    def __init__(
+        self,
+        researcher_model: str = RESEARCHER_MODEL,
+        writer_model:     str = WRITER_MODEL,
+        checker_model:    str = CHECKER_MODEL,
+    ):
+        self._researcher_model = researcher_model
+        self._writer_model     = writer_model
+        self._checker_model    = checker_model
         self._runs: dict[str, dict] = {}                  # run_id → state
         self._events: dict[str, asyncio.Event] = {}       # run_id:stage → event
         self._decisions: dict[str, bool] = {}             # run_id:stage → approved
@@ -320,7 +387,7 @@ class ResearchCrew:
     async def run(
         self,
         topic: str,
-        model: str = DEFAULT_MODEL,
+        model: str = DEFAULT_MODEL,   # kept for API compat; per-agent models override this
         ws_send: Callable[[dict], Awaitable[None]] | None = None,
     ) -> Article | None:
         run_id = str(uuid.uuid4())[:8]
@@ -332,60 +399,75 @@ class ResearchCrew:
                 await ws_send(msg)
 
         try:
-            # ── Phase 1: Researcher ───────────────────────────────────────────
+            # ── Phase 1: Researcher (text-only) ──────────────────────────────
             self._runs[run_id]["status"] = "researching"
-            await send({"type": "crew_step", "agent": "researcher", "status": "running",
-                        "topic": topic})
-
-            report = await self._run_researcher(run_id, topic, model, send)
-            self._runs[run_id]["report"] = {**asdict(report), "tokens": report.tokens.as_dict()}
-
-            # Researcher auto-completes; no human gate — proceed directly to writer
             await send({
-                "type": "crew_step", "agent": "researcher", "status": "done",
-                "report": {**asdict(report), "tokens": report.tokens.as_dict()},
+                "type": "crew_step", "agent": "researcher", "status": "running",
+                "topic": topic, "model_label": _model_label(self._researcher_model),
             })
 
-            # ── Phase 2: Writer+Editor ────────────────────────────────────────
-            self._runs[run_id]["status"] = "writing"
-            await send({"type": "crew_step", "agent": "writer", "status": "running"})
+            report = await self._run_researcher(run_id, topic, send)
+            self._runs[run_id]["report"] = {**asdict(report), "tokens": report.tokens.as_dict()}
 
-            article = await self._run_writer(run_id, report, model, send)
+            await send({
+                "type": "crew_step", "agent": "researcher", "status": "done",
+                "model_label": _model_label(self._researcher_model),
+                "report": {**asdict(report), "tokens": report.tokens.as_dict()},
+                "tokens": report.tokens.as_dict(),
+            })
+
+            # ── Phase 2: Writer (VLM — receives typed visual handoff) ─────────
+            # Download the image URLs the researcher harvested; pass as b64 to the VLM.
+            img_b64 = await asyncio.get_event_loop().run_in_executor(
+                None, _fetch_images_as_b64, report.images
+            )
+            self._runs[run_id]["status"] = "writing"
+            await send({
+                "type": "crew_step", "agent": "writer", "status": "running",
+                "model_label": _model_label(self._writer_model),
+                "image_count": len(img_b64),
+            })
+
+            article = await self._run_writer(run_id, report, img_b64, send)
             self._runs[run_id]["article"] = {
                 **asdict(article),
                 "tokens": article.tokens.as_dict(),
                 "crew_tokens": article.crew_tokens.as_dict(),
             }
 
-            # ── Phase 3: Fact-Checker ─────────────────────────────────────────
+            # ── Phase 3: FactChecker (VLM — same visual context) ─────────────
             self._runs[run_id]["status"] = "checking"
-            await send({"type": "crew_step", "agent": "factchecker", "status": "running"})
+            await send({
+                "type": "crew_step", "agent": "factchecker", "status": "running",
+                "model_label": _model_label(self._checker_model),
+                "image_count": len(img_b64),
+            })
 
-            validation = await self._run_checker(run_id, article, model, send)
+            validation = await self._run_checker(run_id, article, img_b64, send)
             self._runs[run_id]["validation"] = {
                 **asdict(validation), "tokens": validation.tokens.as_dict()
             }
             await send({
                 "type": "crew_step", "agent": "factchecker", "status": "done",
+                "model_label": _model_label(self._checker_model),
                 "tokens": validation.tokens.as_dict(),
             })
 
-            # Full crew total now includes checker
             full_crew = TokenUsage(
                 prompt=report.tokens.prompt + article.tokens.prompt + validation.tokens.prompt,
                 completion=report.tokens.completion + article.tokens.completion + validation.tokens.completion,
             )
 
-            # Present article + validation together for human publish decision
             await send({
                 "type": "crew_step", "agent": "writer", "status": "needs_approval",
+                "model_label": _model_label(self._writer_model),
                 "article": {**asdict(article),
                             "tokens": article.tokens.as_dict(),
                             "crew_tokens": full_crew.as_dict()},
                 "validation": {**asdict(validation), "tokens": validation.tokens.as_dict()},
+                "tokens": article.tokens.as_dict(),
             })
 
-            # Wait for human publish approval
             approved = await self._wait_for_approval(run_id, "publish")
             status = "approved" if approved else "rejected"
             article.status = status
@@ -402,7 +484,6 @@ class ResearchCrew:
 
     async def _wait_for_approval(self, run_id: str, stage: str, timeout: float = 300.0) -> bool:
         key = f"{run_id}:{stage}"
-        # Approval may have arrived before we registered the event (early-POST race)
         if key in self._decisions:
             return self._decisions.pop(key)
         event = asyncio.Event()
@@ -415,8 +496,7 @@ class ResearchCrew:
             self._events.pop(key, None)
         return self._decisions.pop(key, False)
 
-    async def _run_researcher(self, run_id: str, topic: str, model: str,
-                               send: Callable) -> ResearchReport:
+    async def _run_researcher(self, run_id: str, topic: str, send: Callable) -> ResearchReport:
         gate = _make_gate(_RESEARCHER_SPECS, f"crew-researcher-{run_id}")
         conversation = [{"role": "system", "content": _RESEARCHER_SYSTEM}]
         images_seen: list[str] = []
@@ -430,19 +510,24 @@ class ResearchCrew:
             if msg.get("type") == "tool_result":
                 images_seen.extend(msg.get("images", []))
 
+        # Researcher is text-only — no images= argument
         _, _, raw_tokens = await loop.run_in_executor(
             None, run_agent_turn,
             f"Research this topic thoroughly and produce a structured report:\n\n{topic}",
-            conversation, model, gate, False, step_cb, _RESEARCHER_SYSTEM,
+            conversation, self._researcher_model, gate, False, step_cb, _RESEARCHER_SYSTEM,
         )
 
         tokens = TokenUsage()
         tokens.add(raw_tokens)
         raw_summary = conversation[-1]["content"] if len(conversation) > 1 else ""
-        return _parse_research_report(raw_summary, topic, run_id, tokens, list(dict.fromkeys(images_seen))[:12])
+        return _parse_research_report(
+            raw_summary, topic, run_id, tokens,
+            list(dict.fromkeys(images_seen))[:12],
+        )
 
-    async def _run_writer(self, run_id: str, report: ResearchReport, model: str,
-                           send: Callable) -> Article:
+    async def _run_writer(self, run_id: str, report: ResearchReport,
+                          img_b64: list[str], send: Callable) -> Article:
+        """VLM writer — receives the researcher's typed handoff including visual context."""
         gate = _make_gate(_WRITER_SPECS, f"crew-writer-{run_id}")
         conversation = [{"role": "system", "content": _WRITER_SYSTEM}]
         loop = asyncio.get_event_loop()
@@ -453,8 +538,14 @@ class ResearchCrew:
                 lambda m=msg: asyncio.ensure_future(_send_nowait(send, m))
             )
 
+        visual_note = (
+            f"\n\nVISUAL CONTEXT: {len(img_b64)} image(s) from the research pages are "
+            f"attached. Use them to add visual accuracy and vivid detail to the article."
+            if img_b64 else ""
+        )
+
         research_input = (
-            f"Write a polished article based on the following research report:\n\n"
+            f"Write a polished article based on the following research report:{visual_note}\n\n"
             f"TOPIC: {report.topic}\n\n"
             f"CLAIMS:\n" + "\n".join(f"- {c}" for c in report.claims) + "\n\n"
             f"SOURCES:\n" + "\n".join(
@@ -463,9 +554,11 @@ class ResearchCrew:
             f"FULL RESEARCH:\n{report.raw_summary}"
         )
 
+        # Pass base64 images — the VLM will see them on the first LLM call
         _, _, raw_tokens = await loop.run_in_executor(
             None, run_agent_turn,
-            research_input, conversation, model, gate, False, step_cb, _WRITER_SYSTEM,
+            research_input, conversation, self._writer_model,
+            gate, False, step_cb, _WRITER_SYSTEM, img_b64 or None,
         )
 
         tokens = TokenUsage()
@@ -477,8 +570,9 @@ class ResearchCrew:
         body = conversation[-1]["content"] if len(conversation) > 1 else ""
         return _parse_article(body, run_id, tokens, crew_tokens)
 
-    async def _run_checker(self, run_id: str, article: Article, model: str,
-                            send: Callable) -> ValidationReport:
+    async def _run_checker(self, run_id: str, article: Article,
+                           img_b64: list[str], send: Callable) -> ValidationReport:
+        """VLM fact-checker — receives the same visual context as the writer for cross-verification."""
         gate = _make_gate(_CHECKER_SPECS, f"crew-checker-{run_id}")
         conversation = [{"role": "system", "content": _CHECKER_SYSTEM}]
         loop = asyncio.get_event_loop()
@@ -489,8 +583,14 @@ class ResearchCrew:
                 lambda m=msg: asyncio.ensure_future(_send_nowait(send, m))
             )
 
+        visual_note = (
+            f"\n\nVISUAL CONTEXT: {len(img_b64)} image(s) from the research pages are attached."
+            f" Use them to visually verify any claims about images, charts, or screenshots."
+            if img_b64 else ""
+        )
+
         checker_input = (
-            f"Fact-check the following article. Verify 3–5 key factual claims.\n\n"
+            f"Fact-check the following article. Verify 3–5 key factual claims.{visual_note}\n\n"
             f"HEADLINE: {article.headline}\n\n"
             f"ARTICLE:\n{article.body[:3000]}\n\n"
             f"SOURCES CITED:\n" + "\n".join(f"- {s}" for s in article.sources[:5])
@@ -498,7 +598,8 @@ class ResearchCrew:
 
         _, _, raw_tokens = await loop.run_in_executor(
             None, run_agent_turn,
-            checker_input, conversation, model, gate, False, step_cb, _CHECKER_SYSTEM,
+            checker_input, conversation, self._checker_model,
+            gate, False, step_cb, _CHECKER_SYSTEM, img_b64 or None,
         )
 
         tokens = TokenUsage()

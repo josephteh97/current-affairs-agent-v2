@@ -223,9 +223,12 @@ async def crew_ws(ws: WebSocket) -> None:
 
 
 @app.post("/crew/approve")
-async def crew_approve(req: CrewApproveRequest) -> dict:
-    ok = _crew.approve(req.run_id, "research", req.approved)
-    return {"ok": ok, "run_id": req.run_id, "approved": req.approved}
+async def crew_approve(req: CrewApproveRequest) -> JSONResponse:
+    # Research gate was removed — crew auto-advances after the researcher finishes.
+    return JSONResponse(
+        {"error": "Research approval gate removed; crew proceeds automatically after research."},
+        status_code=410,
+    )
 
 
 @app.post("/crew/publish")

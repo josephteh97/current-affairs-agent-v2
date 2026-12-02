@@ -225,6 +225,8 @@ a { color: var(--accent); }
 }
 @keyframes dot-pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(0.7); } }
 
+.pipeline-model  { font-size: 0.63rem; color: var(--accent3); font-weight: 500; letter-spacing: 0.3px; margin-top: 2px; }
+.pipeline-images { font-size: 0.63rem; color: var(--warn); font-weight: 500; }
 .pipeline-tokens { font-size: 0.68rem; color: var(--accent); font-weight: 600; }
 .pipeline-tools  { font-size: 0.65rem; color: var(--text-dim); }
 .pipeline-latest {

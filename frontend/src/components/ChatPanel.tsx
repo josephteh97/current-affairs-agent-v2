@@ -4,8 +4,6 @@ import type { AgentMsg } from "../hooks/useAgentWS";
 import { AgentThoughts } from "./AgentThoughts";
 import { ImageGallery } from "./ImageGallery";
 import { TokenCounter } from "./TokenCounter";
-import { ApprovalModal } from "./ApprovalModal";
-import type { ResearchReport } from "./ApprovalModal";
 import { PublishModal } from "./PublishModal";
 import type { Article, ValidationReport } from "./PublishModal";
 import { CrewPipeline } from "./CrewPipeline";
@@ -34,18 +32,27 @@ export function ChatPanel() {
   const [busy, setBusy] = useState(false);
   const [mode, setMode] = useState<"chat" | "crew">("chat");
   const [crewTopic, setCrewTopic] = useState("");
-  const [pendingReport, setPendingReport] = useState<ResearchReport | null>(null);
   const [pendingArticle, setPendingArticle] = useState<Article | null>(null);
   const [pendingValidation, setPendingValidation] = useState<ValidationReport | null>(null);
-  // Image paste state for chat
+  // Stores full data-URIs (e.g. "data:image/png;base64,...") to preserve MIME type for previews
   const [pastedImages, setPastedImages] = useState<string[]>([]);
   const chatBottomRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const crewWSRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [chat]);
 
+  // Close any open crew WebSocket when switching modes or on unmount
+  useEffect(() => {
+    return () => {
+      crewWSRef.current?.close();
+      crewWSRef.current = null;
+    };
+  }, [mode]);
+
+  // Chat WebSocket handler — crew messages arrive on crewWSRef, not here
   useEffect(() => {
     const unsub = subscribe((msg) => {
       setSteps((prev) => [...prev, { id: _stepId++, msg }]);
@@ -63,19 +70,6 @@ export function ChatPanel() {
         setBusy(false);
       }
 
-      if (msg.type === "crew_step") {
-        if (msg.status === "needs_approval" && "report" in msg) {
-          setPendingReport(msg.report as ResearchReport);
-        }
-        if (msg.status === "needs_approval" && "article" in msg) {
-          setPendingArticle(msg.article as Article);
-          if ("validation" in msg) setPendingValidation(msg.validation as ValidationReport);
-        }
-        if (msg.status === "approved" || msg.status === "rejected") {
-          setBusy(false);
-        }
-      }
-
       if (msg.type === "error") {
         setChat((prev) => [...prev, { role: "assistant", text: `Error: ${msg.text}` }]);
         setBusy(false);
@@ -89,8 +83,9 @@ export function ChatPanel() {
   const handleImageFile = useCallback((file: File) => {
     const reader = new FileReader();
     reader.onload = (e) => {
-      const b64 = (e.target?.result as string).split(",")[1];
-      if (b64) setPastedImages((prev) => [...prev.slice(-2), b64]);
+      // Store the full data-URI so the thumbnail can render with correct MIME type
+      const dataUri = e.target?.result as string;
+      if (dataUri) setPastedImages((prev) => [...prev.slice(-2), dataUri]);
     };
     reader.readAsDataURL(file);
   }, []);
@@ -122,7 +117,8 @@ export function ChatPanel() {
     setBusy(true);
     setInput("");
     const payload: Record<string, unknown> = { query: q };
-    if (pastedImages.length) payload.images = pastedImages;
+    // Backend expects raw base64 — strip the "data:<mime>;base64," prefix
+    if (pastedImages.length) payload.images = pastedImages.map(uri => uri.split(",")[1]);
     send(payload);
     setPastedImages([]);
   }, [input, busy, send, pastedImages]);
@@ -134,20 +130,21 @@ export function ChatPanel() {
     if (!topic || busy) return;
     setSteps([]);
     setImages([]);
-    setPendingReport(null);
     setPendingArticle(null);
     setPendingValidation(null);
     setBusy(true);
 
-    const crewWS = new WebSocket("ws://localhost:8000/crew/ws");
-    crewWS.onopen = () => crewWS.send(JSON.stringify({ topic }));
-    crewWS.onmessage = (ev) => {
+    // Close any previous crew socket before opening a new one
+    crewWSRef.current?.close();
+    const ws = new WebSocket("ws://localhost:8000/crew/ws");
+    crewWSRef.current = ws;
+
+    ws.onopen = () => ws.send(JSON.stringify({ topic }));
+    ws.onmessage = (ev) => {
       try {
         const msg: AgentMsg = JSON.parse(ev.data);
         setSteps((prev) => [...prev, { id: _stepId++, msg }]);
-        if (msg.type === "crew_step" && msg.status === "needs_approval" && "report" in msg) {
-          setPendingReport(msg.report as ResearchReport);
-        }
+
         if (msg.type === "crew_step" && msg.status === "needs_approval" && "article" in msg) {
           setPendingArticle(msg.article as Article);
           if ("validation" in msg) setPendingValidation(msg.validation as ValidationReport);
@@ -155,34 +152,26 @@ export function ChatPanel() {
         if (msg.type === "crew_step" &&
             (msg.status === "approved" || msg.status === "rejected" || msg.status === "error")) {
           setBusy(false);
-          crewWS.close();
+          ws.close();
+          crewWSRef.current = null;
         }
         if (msg.type === "tool_result" && msg.images?.length) {
           setImages((prev) => [...new Set([...prev, ...msg.images])].slice(0, 20));
         }
+        if (msg.type === "error") {
+          setBusy(false);
+          ws.close();
+          crewWSRef.current = null;
+        }
       } catch {}
     };
-    crewWS.onerror = () => setBusy(false);
+    ws.onerror = () => {
+      setBusy(false);
+      crewWSRef.current = null;
+    };
   }, [crewTopic, busy]);
 
-  // ── Approval handlers ─────────────────────────────────────────────────────
-
-  const approveResearch = useCallback(async (runId: string) => {
-    await fetch(`${API}/crew/approve`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ run_id: runId, approved: true }),
-    });
-    setPendingReport(null);
-  }, []);
-
-  const rejectResearch = useCallback(async (runId: string) => {
-    await fetch(`${API}/crew/approve`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ run_id: runId, approved: false }),
-    });
-    setPendingReport(null);
-    setBusy(false);
-  }, []);
+  // ── Publish handlers ──────────────────────────────────────────────────────
 
   const publishArticle = useCallback(async (runId: string) => {
     await fetch(`${API}/crew/publish`, {
@@ -257,12 +246,12 @@ export function ChatPanel() {
                 <div ref={chatBottomRef} />
               </div>
 
-              {/* Image paste preview */}
+              {/* Image paste preview — uses full data-URI for correct MIME rendering */}
               {pastedImages.length > 0 && (
                 <div className="paste-preview">
-                  {pastedImages.map((_, i) => (
+                  {pastedImages.map((dataUri, i) => (
                     <div key={i} className="paste-thumb">
-                      <img src={`data:image/jpeg;base64,${pastedImages[i]}`} alt="pasted" />
+                      <img src={dataUri} alt="pasted" />
                       <button className="paste-remove" onClick={() => setPastedImages(p => p.filter((_, j) => j !== i))}>✕</button>
                     </div>
                   ))}
@@ -329,9 +318,6 @@ export function ChatPanel() {
         </div>
       </div>
 
-      {pendingReport && (
-        <ApprovalModal report={pendingReport} onApprove={approveResearch} onReject={rejectResearch} />
-      )}
       {pendingArticle && (
         <PublishModal
           article={pendingArticle}
