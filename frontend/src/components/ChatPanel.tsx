@@ -277,7 +277,7 @@ export function ChatPanel() {
                   onKeyDown={(e) => e.key === "Enter" && !e.shiftKey && submitChat()}
                   onPaste={handlePaste}
                   placeholder={pastedImages.length ? "Ask about the image…" : "Ask about current affairs…"}
-                  disabled={busy || !connected}
+                  disabled={busy}
                 />
                 <button className="send-btn" onClick={submitChat} disabled={busy || !connected}>
                   {busy ? "…" : "Send"}
