@@ -14,6 +14,7 @@ interface ChatMessage {
   role: "user" | "assistant";
   text: string;
   images?: string[];
+  tokens?: { prompt: number; completion: number };
 }
 
 interface Step {
@@ -66,7 +67,8 @@ export function ChatPanel() {
 
       if (msg.type === "answer" || msg.type === "done") {
         const text = msg.type === "answer" ? msg.text : msg.answer;
-        setChat((prev) => [...prev, { role: "assistant", text }]);
+        const tokens = msg.type === "done" ? msg.tokens : undefined;
+        setChat((prev) => [...prev, { role: "assistant", text, tokens }]);
         setBusy(false);
       }
 
@@ -235,7 +237,14 @@ export function ChatPanel() {
               <div className="chat-history">
                 {chat.map((m, i) => (
                   <div key={i} className={`chat-msg chat-${m.role}`}>
-                    <span className="chat-role">{m.role === "user" ? "You" : "ARIA"}</span>
+                    <div className="chat-msg-header">
+                      <span className="chat-role">{m.role === "user" ? "You" : "ARIA"}</span>
+                      {m.tokens && (
+                        <span className="chat-tokens">
+                          {m.tokens.prompt.toLocaleString()}p · {m.tokens.completion.toLocaleString()}c
+                        </span>
+                      )}
+                    </div>
                     {m.images?.length && (
                       <div className="chat-imgs">
                         {m.images.map((_, j) => (

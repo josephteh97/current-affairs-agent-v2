@@ -95,7 +95,7 @@ async def _run_agent_streaming(query: str, model: str, ws: WebSocket,
         audit=AuditLog(AUDIT_LOG, host="api"),
     )
 
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
 
     async def run_in_thread():
         try:
