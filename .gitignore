@@ -6,3 +6,7 @@ logs/
 
 # Container data volume (memory, ratings, audit log)
 data/
+
+# Exported context and memory files (may contain sensitive data)
+***-continued-from-previous-c.txt
+context/
