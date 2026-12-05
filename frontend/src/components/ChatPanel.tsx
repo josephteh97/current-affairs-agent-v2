@@ -65,10 +65,8 @@ export function ChatPanel() {
         });
       }
 
-      if (msg.type === "answer" || msg.type === "done") {
-        const text = msg.type === "answer" ? msg.text : msg.answer;
-        const tokens = msg.type === "done" ? msg.tokens : undefined;
-        setChat((prev) => [...prev, { role: "assistant", text, tokens }]);
+      if (msg.type === "done") {
+        setChat((prev) => [...prev, { role: "assistant", text: msg.answer, tokens: msg.tokens }]);
         setBusy(false);
       }
 
@@ -217,10 +215,10 @@ export function ChatPanel() {
 
       {/* ── Mode tabs ─────────────────────────────────────────────────── */}
       <div className="mode-tabs">
-        <button className={`tab ${mode === "chat" ? "tab-active" : ""}`} onClick={() => setMode("chat")}>
+        <button className={`tab ${mode === "chat" ? "tab-active" : ""}`} onClick={() => { setMode("chat"); setSteps([]); }}>
           💬 Chat
         </button>
-        <button className={`tab ${mode === "crew" ? "tab-active" : ""}`} onClick={() => setMode("crew")}>
+        <button className={`tab ${mode === "crew" ? "tab-active" : ""}`} onClick={() => { setMode("crew"); setSteps([]); }}>
           🤖 Research Crew
         </button>
       </div>

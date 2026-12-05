@@ -102,8 +102,6 @@ export function CrewPipeline({ steps }: { steps: Step[] }) {
     processedRef.current = steps.length;
   }, [steps]);
 
-  if (stations.every(s => s.status === "idle")) return null;
-
   return (
     <div className="pipeline">
       {stations.map((st, i) => (
