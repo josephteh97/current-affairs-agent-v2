@@ -156,10 +156,13 @@ def _make_gate(specs: dict, audit_host: str) -> ToolGate:
 # ── System prompts ────────────────────────────────────────────────────────────
 # Functions so the date is fresh on every crew run, not frozen at import time.
 
+def _today() -> str:
+    return datetime.date.today().isoformat()
+
+
 def _researcher_system() -> str:
-    today = datetime.date.today().isoformat()
     return f"""You are a Research Scout for ARIA, an agentic news intelligence system.
-Today is {today}.
+Today is {_today()}.
 
 Your sole job: research a given topic thoroughly and produce a structured report.
 
@@ -196,9 +199,8 @@ Cite every claim. If you cannot find reliable sources, say so honestly."""
 
 
 def _checker_system() -> str:
-    today = datetime.date.today().isoformat()
     return f"""You are a Fact-Checker for ARIA, an agentic news intelligence system.
-Today is {today}.
+Today is {_today()}.
 
 You will receive a draft article. Your job: counter-check 3–5 key factual claims by doing fresh web searches.
 
@@ -237,9 +239,8 @@ Only check factual, verifiable claims — skip opinions and predictions."""
 
 
 def _writer_system() -> str:
-    today = datetime.date.today().isoformat()
     return f"""You are a Writer and Editor for ARIA, an agentic news intelligence system.
-Today is {today}.
+Today is {_today()}.
 
 You will receive a structured Research Report. Your job: write a polished, well-sourced article.
 
@@ -306,7 +307,7 @@ def _parse_research_report(text: str, topic: str, run_id: str, tokens: TokenUsag
 def _parse_article(text: str, run_id: str, tokens: TokenUsage,
                    crew_tokens: TokenUsage) -> Article:
     headline_m = re.search(r"^#\s+(.+)", text, re.MULTILINE)
-    headline = headline_m.group(1).strip() if headline_m else text.splitlines()[0][:120]
+    headline = headline_m.group(1).strip() if headline_m else (text.splitlines()[0][:120] if text.strip() else "Untitled")
 
     raw_sources = (_parse_section(text, "Sources") or _parse_section(text, "Source")
                    or _parse_section(text, "References"))
@@ -501,6 +502,10 @@ class ResearchCrew:
         except BaseException as e:
             self._runs[run_id]["status"] = "error"
             await send({"type": "error", "text": str(e)})
+            asyncio.get_running_loop().call_later(600, lambda: (
+                self._runs.pop(run_id, None),
+                self._decisions.pop(f"{run_id}:publish", None),
+            ))
             if isinstance(e, asyncio.CancelledError):
                 raise
             return None

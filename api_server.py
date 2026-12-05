@@ -213,10 +213,19 @@ async def crew_ws(ws: WebSocket) -> None:
             await ws.send_json({"type": "error", "text": "topic required"})
             return
         task = asyncio.create_task(_crew.run(topic=topic, model=model, ws_send=ws_send))
-        try:
-            await task
-        except WebSocketDisconnect:
-            task.cancel()
+
+        async def _watch_disconnect() -> None:
+            try:
+                await ws.receive()
+            except WebSocketDisconnect:
+                pass
+
+        watcher = asyncio.create_task(_watch_disconnect())
+        done, pending = await asyncio.wait(
+            {task, watcher}, return_when=asyncio.FIRST_COMPLETED
+        )
+        for t in pending:
+            t.cancel()
     except WebSocketDisconnect:
         pass
 

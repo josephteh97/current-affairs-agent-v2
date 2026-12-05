@@ -54,6 +54,11 @@ export function ChatPanel() {
     };
   }, [mode]);
 
+  // Clear thought steps whenever mode changes (tabs or programmatic)
+  useEffect(() => {
+    setSteps([]);
+  }, [mode]);
+
   // Chat WebSocket handler — crew messages arrive on crewWSRef, not here
   useEffect(() => {
     const unsub = subscribe((msg) => {
@@ -216,10 +221,10 @@ export function ChatPanel() {
 
       {/* ── Mode tabs ─────────────────────────────────────────────────── */}
       <div className="mode-tabs">
-        <button className={`tab ${mode === "chat" ? "tab-active" : ""}`} onClick={() => { setMode("chat"); setSteps([]); }}>
+        <button className={`tab ${mode === "chat" ? "tab-active" : ""}`} onClick={() => setMode("chat")}>
           💬 Chat
         </button>
-        <button className={`tab ${mode === "crew" ? "tab-active" : ""}`} onClick={() => { setMode("crew"); setSteps([]); }}>
+        <button className={`tab ${mode === "crew" ? "tab-active" : ""}`} onClick={() => setMode("crew")}>
           🤖 Research Crew
         </button>
       </div>
@@ -289,7 +294,7 @@ export function ChatPanel() {
                   onKeyDown={(e) => e.key === "Enter" && !e.shiftKey && submitChat()}
                   onPaste={handlePaste}
                   placeholder={pastedImages.length ? "Ask about the image…" : "Ask about current affairs…"}
-                  disabled={busy}
+                  disabled={busy || !connected}
                 />
                 <button className="send-btn" onClick={submitChat} disabled={busy || !connected}>
                   {busy ? "…" : "Send"}
