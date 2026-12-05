@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
 import { useAgentWS } from "../hooks/useAgentWS";
 import type { AgentMsg } from "../hooks/useAgentWS";
 import { AgentThoughts } from "./AgentThoughts";
@@ -235,9 +236,9 @@ export function ChatPanel() {
                   <div key={i} className={`chat-msg chat-${m.role}`}>
                     <div className="chat-msg-header">
                       <span className="chat-role">{m.role === "user" ? "You" : "ARIA"}</span>
-                      {m.tokens && (
+                      {m.role === "assistant" && m.tokens && (
                         <span className="chat-tokens">
-                          {m.tokens.prompt.toLocaleString()}p · {m.tokens.completion.toLocaleString()}c
+                          {m.tokens.prompt.toLocaleString()}p&nbsp;prompt · {m.tokens.completion.toLocaleString()}c&nbsp;completion
                         </span>
                       )}
                     </div>
@@ -248,7 +249,13 @@ export function ChatPanel() {
                         ))}
                       </div>
                     )}
-                    <p className="chat-text">{m.text}</p>
+                    {m.role === "assistant" ? (
+                      <div className="chat-text chat-md">
+                        <ReactMarkdown>{m.text}</ReactMarkdown>
+                      </div>
+                    ) : (
+                      <p className="chat-text">{m.text}</p>
+                    )}
                   </div>
                 ))}
                 {busy && (
