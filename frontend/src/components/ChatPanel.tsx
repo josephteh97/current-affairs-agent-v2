@@ -112,7 +112,7 @@ export function ChatPanel() {
 
   const submitChat = useCallback(() => {
     const q = input.trim();
-    if (!q || busy) return;
+    if (!q || busy || !connected) return;
     setChat((prev) => [...prev, { role: "user", text: q, images: pastedImages.length ? pastedImages : undefined }]);
     setSteps([]);
     setImages([]);
@@ -141,15 +141,12 @@ export function ChatPanel() {
     const ws = new WebSocket("ws://localhost:8000/crew/ws");
     crewWSRef.current = ws;
 
-    ws.onopen = () => {
-      // Guard: if cleanup already closed this socket, don't send
-      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ topic }));
-    };
-    // Safety net: if the socket closes unexpectedly (e.g. mode switch before onopen),
-    // release the busy lock so the UI doesn't freeze permanently.
+    ws.onopen = () => ws.send(JSON.stringify({ topic }));
     ws.onclose = () => {
-      if (crewWSRef.current === ws) crewWSRef.current = null;
-      setBusy(false);
+      if (crewWSRef.current === ws) {
+        crewWSRef.current = null;
+        setBusy(false);
+      }
     };
     ws.onmessage = (ev) => {
       try {
@@ -191,6 +188,7 @@ export function ChatPanel() {
     });
     setPendingArticle(null);
     setPendingValidation(null);
+    setBusy(false);
   }, []);
 
   const rejectArticle = useCallback(async (runId: string) => {

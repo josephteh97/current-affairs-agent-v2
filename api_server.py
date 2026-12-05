@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import queue
+import uuid
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -135,7 +136,7 @@ async def chat(req: ChatRequest) -> dict:
     conversation = [{"role": "system", "content": system_prompt}]
     gate = ToolGate(confirm=None, audit=AuditLog(AUDIT_LOG, host="api"))
 
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     answer, tools_used, turn_tokens = await loop.run_in_executor(
         None, run_agent_turn, req.query, conversation, req.model, gate,
     )
@@ -186,15 +187,9 @@ async def status() -> dict:
 
 @app.post("/crew/run")
 async def crew_run(req: CrewRunRequest) -> dict:
-    run_id_placeholder: list[str] = []
-
-    # Fire-and-forget; clients track progress via WebSocket or GET /crew/{run_id}
-    async def launch():
-        await _crew.run(topic=req.topic, model=req.model)
-
-    asyncio.create_task(launch())
-    # Return immediately; run_id is embedded in WebSocket messages
-    return {"status": "started", "topic": req.topic}
+    run_id = str(uuid.uuid4())[:8]
+    asyncio.create_task(_crew.run(topic=req.topic, model=req.model, run_id=run_id))
+    return {"status": "started", "topic": req.topic, "run_id": run_id}
 
 
 @app.websocket("/crew/ws")
@@ -217,7 +212,11 @@ async def crew_ws(ws: WebSocket) -> None:
         if not topic:
             await ws.send_json({"type": "error", "text": "topic required"})
             return
-        await _crew.run(topic=topic, model=model, ws_send=ws_send)
+        task = asyncio.create_task(_crew.run(topic=topic, model=model, ws_send=ws_send))
+        try:
+            await task
+        except WebSocketDisconnect:
+            task.cancel()
     except WebSocketDisconnect:
         pass
 
